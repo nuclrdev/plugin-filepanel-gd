@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "version": "${project.version}",
+  "platformSdkVersion": "${platform.sdk.min.version}",
+	"plugins": [
+		{
+			"class": "dev.nuclr.plugin.core.panel.gdrive.GDrivePlugin",
+			"type": "FilePanel",
+			"id": "dev.nuclr.plugin.core.panel.gdrive",
+			"name": "Google Drive",
+			"version": "${project.version}",
+			"description": "Browse Google Drive and share files from any panel through your own Drive.",
+			"author": "Nuclr Development Team",
+			"license": "Apache-2.0",
+			"website": "https://nuclr.dev",
+			"pageUrl": "https://github.com/nuclrdev/plugin-filepanel-gd",
+			"docUrl": "https://github.com/nuclrdev/plugin-filepanel-gd",
+			"developer": "Official",
+			"singleton": false,
+			"connections": true,
+			"share": { "label": "Google Drive" }
+		}
+	]
+}
