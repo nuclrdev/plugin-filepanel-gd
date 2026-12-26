@@ -149,10 +149,19 @@ final class PanelActions {
 				DriveApi api = api(row);
 				Path folder = Files.createTempDirectory("nuclr-gdrive-edit-");
 				var report = new Transfer.Report[1];
-				ProgressDialog.run(title, watch -> report[0] = Transfer.out(api, List.of(file), folder,
-						Transfer.Existing.OVERWRITE, false, watch));
+				var session = new EditSessions.Session[1];
 				Path copy = folder.resolve(Transfer.safeName(file.name()));
-				if (report[0] == null || report[0].done != 1 || !Files.exists(copy)) {
+				ProgressDialog.run(title, watch -> {
+					report[0] = Transfer.out(api, List.of(file), folder, Transfer.Existing.OVERWRITE, false, watch);
+					if (report[0].done == 1 && Files.exists(copy)) {
+						try {
+							session[0] = EditSessions.instance().open(api, file, copy); // asks Google: not on the event thread
+						} catch (IOException e) {
+							report[0].problems.add(file.name() + ": " + Errors.message(e));
+						}
+					}
+				});
+				if (session[0] == null) {
 					if (report[0] != null) {
 						show(title, report[0]);
 					}
@@ -160,7 +169,7 @@ final class PanelActions {
 					Files.deleteIfExists(folder);
 					return;
 				}
-				EditSessions.instance(context).start(api, file, copy, context);
+				EditSessions.instance().start(session[0], file, context);
 			} catch (IOException e) {
 				Dialogs.error(Dialogs.active(), title, Errors.message(e));
 			}
@@ -423,9 +432,15 @@ final class PanelActions {
 				return;
 			}
 			var report = new Transfer.Report[1];
+			String[] link = { row.file().webViewLink() };
 			ProgressDialog.run(title, watch -> report[0] = each(watch, rows, "canShare", "denied.share", (api, file) -> {
 				try {
-					api.permitAnyone(file.id());
+					if (file.shortcut()) {
+						// A shortcut shares what it points at, and it is that file's link that opens.
+						String target = api.get(file.targetId()).webViewLink();
+						link[0] = target != null ? target : link[0];
+					}
+					api.permitAnyone(file.targetId());
 				} catch (DriveException e) {
 					if (e.status() == 403 && !e.is("rateLimitExceeded") && !e.is("userRateLimitExceeded")
 							&& !e.is("insufficientFilePermissions")) {
@@ -436,7 +451,7 @@ final class PanelActions {
 			}));
 			if (report[0] != null && report[0].done == 1) {
 				Toolkit.getDefaultToolkit().getSystemClipboard()
-						.setContents(new StringSelection(row.file().webViewLink()), null);
+						.setContents(new StringSelection(link[0]), null);
 				Dialogs.info(Dialogs.active(), title, tr("share.link.done"));
 			} else if (report[0] != null) {
 				show(title, report[0]);
@@ -459,7 +474,7 @@ final class PanelActions {
 			int[] removed = { -1 };
 			var report = new Transfer.Report[1];
 			ProgressDialog.run(title, watch -> report[0] = each(watch, rows, "canShare", "denied.share",
-					(api, file) -> removed[0] = api.unshare(file.id())));
+					(api, file) -> removed[0] = api.unshare(file.targetId())));
 			if (removed[0] >= 0) {
 				Dialogs.info(Dialogs.active(), title,
 						removed[0] == 0 ? tr("share.stop.none") : tr("share.stop.done", removed[0]));

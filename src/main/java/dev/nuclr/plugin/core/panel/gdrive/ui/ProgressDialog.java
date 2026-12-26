@@ -79,7 +79,7 @@ public final class ProgressDialog {
 			@Override
 			public void bytes(long done, long total) {
 				long now = System.currentTimeMillis();
-				if (now - painted < 80 && done < total) {
+				if (now - painted < 80 && (total <= 0 || done < total)) {
 					return; // a fast copy reports far more often than the eye needs
 				}
 				painted = now;
@@ -100,7 +100,7 @@ public final class ProgressDialog {
 		Thread.ofVirtual().name("nuclr-gdrive-work").start(() -> {
 			try {
 				work.accept(watch);
-			} catch (RuntimeException e) {
+			} catch (RuntimeException | StackOverflowError e) {
 				log.error("{} failed: {}", title, e.getMessage(), e);
 			} finally {
 				SwingUtilities.invokeLater(dialog::dispose);

@@ -284,6 +284,49 @@ class GDrivePluginTest {
 				}, new AtomicBoolean(), true));
 	}
 
+	@Test
+	void copyingToAnotherAccountEndsWhenAShortcutLeadsBackIntoTheFolder() throws Exception {
+		account(true);
+		google.add("root", "f1", "Box", FOLDER, null);
+		google.add("f1", "x", "inside.txt", "text/plain", 5L);
+		var loop = google.add("f1", "sc", "Back", "application/vnd.google-apps.shortcut", null);
+		loop.put("shortcutDetails", new HashMap<>(java.util.Map.of("targetId", "f1", "targetMimeType", FOLDER)));
+		var box = named(open(named(open(named(open(DriveRow.root()), "Ada@Example.com")), "My Drive")), "Box");
+
+		var cancel = new AtomicBoolean();
+		var watch = new dev.nuclr.plugin.core.panel.gdrive.service.Transfer.Watch() {
+			@Override
+			public void item(String name) {
+			}
+
+			@Override
+			public void bytes(long done, long total) {
+			}
+
+			@Override
+			public boolean cancelled() {
+				return cancel.get();
+			}
+		};
+		var report = dev.nuclr.plugin.core.panel.gdrive.service.Transfer.in(services.api(services.accounts().list().get(0)), "other-account",
+				null, List.of(box), dev.nuclr.plugin.core.panel.gdrive.service.Transfer.Existing.KEEP_BOTH,
+				dev.nuclr.plugin.core.panel.gdrive.service.Transfer.children(plugin, cancel), watch);
+
+		assertEquals(List.of(), report.problems);
+		assertEquals(2, report.done, "the file, and once more through the shortcut; then the loop ends");
+	}
+
+	@Test
+	void deleteWithTheCursorOnTheWayUpStillActsOnTheMarkedFiles() throws Exception {
+		account(true);
+		google.add("root", "a", "mine.txt", "text/plain", 3L);
+		var rows = open(named(open(named(open(DriveRow.root()), "Ada@Example.com")), "My Drive"));
+		// ".." in My Drive leads to the account, but it is not the account row: it must not be
+		// taken for "remove this account", which would swallow the delete.
+		assertEquals(1, PanelActions.targets(List.of(named(rows, "mine.txt")), named(rows, "..")).size());
+		assertTrue(((DriveRow) named(rows, "..")).isUp());
+	}
+
 	private List<String> keys() {
 		return plugin.menuItems(null).stream().map(dev.nuclr.platform.plugin.NuclrMenuResource::getFunctionKey).toList();
 	}

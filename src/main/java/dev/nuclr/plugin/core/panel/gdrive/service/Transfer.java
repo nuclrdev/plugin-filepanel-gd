@@ -84,8 +84,13 @@ public final class Transfer {
 	private final Existing existing;
 	private final Watch watch;
 	private final Report report = new Report();
-	/** Drive folders already entered: a shortcut can lead back into its own folder. */
+	/**
+	 * The folders the run is inside right now, outermost first: a shortcut can lead back into a
+	 * folder it is in, and that loop must end. A folder met again elsewhere is copied again.
+	 */
 	private final Set<String> entered = new HashSet<>();
+	/** Folders this run created in Drive: a folder copied into itself must not copy its own copy. */
+	private final Set<String> made = new HashSet<>();
 
 	private Transfer(DriveApi api, Existing existing, Watch watch) {
 		this.api = api;
@@ -125,15 +130,18 @@ public final class Transfer {
 		String label = file.name() == null ? "" : file.name();
 		if (file.folder()) {
 			if (!entered.add(file.targetId())) {
-				return; // already copied on this run: a shortcut loop, not a failure
+				return; // a shortcut back into a folder we are inside: a loop, not a failure
 			}
 			Path sub = directory.resolve(fresh(safeName(label), directory, written));
 			try {
 				Files.createDirectories(sub);
+				// What a shortcut points at may be in another drive than the shortcut: do not narrow
+				// the listing to the shortcut's drive, or the folder would look empty.
+				String drive = file.shortcut() ? null : file.driveId();
 				String token = null;
 				do {
 					check();
-					var page = api.children(file.targetId(), file.driveId(), token);
+					var page = api.children(file.targetId(), drive, token);
 					for (DriveFile child : page.files()) {
 						download(child, sub, pdf, written);
 					}
@@ -141,6 +149,8 @@ public final class Transfer {
 				} while (token != null);
 			} catch (IOException e) {
 				fail(label, file, e);
+			} finally {
+				entered.remove(file.targetId());
 			}
 			return;
 		}
@@ -240,8 +250,18 @@ public final class Transfer {
 					folder = api.createFolder(parentId, name);
 					there.putIfAbsent(name, folder);
 				}
-				for (NuclrResource child : children.of(source)) {
-					upload(child, folder.id(), driveId, children, listings);
+				// The panel the folder comes from may hold a link back into it (a Drive shortcut).
+				String key = source.getUuid() != null ? source.getUuid()
+						: source.getPath() != null ? source.getPath().toString() : null;
+				if (key != null && !entered.add(key)) {
+					return;
+				}
+				try {
+					for (NuclrResource child : children.of(source)) {
+						upload(child, folder.id(), driveId, children, listings);
+					}
+				} finally {
+					entered.remove(key);
 				}
 				return;
 			}
@@ -249,11 +269,16 @@ public final class Transfer {
 				report.skipped++;
 				return;
 			}
-			if (found != null && existing == Existing.OVERWRITE && (found.folder() || found.googleDocument())) {
+			if (found != null && existing == Existing.OVERWRITE
+					&& (found.folder() || found.googleDocument() || found.shortcut())) {
 				report.problem(name, tr("transfer.problem.not.replaceable"));
 				return;
 			}
 			watch.item(name);
+			if (source.getPath() != null && Files.isDirectory(source.getPath())) {
+				report.problem(name, tr("transfer.problem.link"));
+				return;
+			}
 			long size = sizeOf(source);
 			DriveApi.BodySource body = () -> open(source);
 			DriveApi.Progress progress = sent -> watch.bytes(sent, size);
@@ -320,18 +345,15 @@ public final class Transfer {
 		watch.item(name);
 		try {
 			if (file.folder() && !file.shortcut()) {
-				if (!entered.add(file.id())) {
-					return;
-				}
-				DriveFile made = api.createFolder(parentId, name);
-				entered.add(made.id()); // a folder copied into itself must not copy its own copy
+				DriveFile created = api.createFolder(parentId, name);
+				made.add(created.id());
 				String token = null;
 				do {
 					check();
 					var page = api.children(file.id(), file.driveId(), token);
 					for (DriveFile child : page.files()) {
-						if (!entered.contains(child.id())) {
-							duplicate(child, made.id(), child.name() == null ? "" : child.name());
+						if (!made.contains(child.id())) {
+							duplicate(child, created.id(), child.name() == null ? "" : child.name());
 						}
 					}
 					token = page.nextPageToken();
@@ -358,6 +380,8 @@ public final class Transfer {
 	public static Report move(DriveApi api, List<DriveFile> sources, String parentId, String driveId, Watch watch) {
 		var run = new Transfer(api, Existing.KEEP_BOTH, watch);
 		try {
+			// "root" is a name for My Drive that reading accepts; a move is given the real ID.
+			String to = "root".equals(parentId) ? api.get("root").id() : parentId;
 			for (DriveFile source : sources) {
 				run.check();
 				String name = source.name() == null ? "" : source.name();
@@ -369,7 +393,9 @@ public final class Transfer {
 					run.report.problem(name, tr("denied.move"));
 				} else {
 					try {
-						api.move(source.id(), source.parent(), parentId);
+						if (!Objects.equals(source.parent(), to)) { // else it is there already
+							api.move(source.id(), source.parent(), to);
+						}
 						run.report.done++;
 						run.report.whole.add(source.id());
 					} catch (IOException e) {
@@ -379,6 +405,8 @@ public final class Transfer {
 			}
 		} catch (DriveException e) {
 			run.stopped(e);
+		} catch (IOException e) {
+			run.report.problems.add(Errors.message(e));
 		}
 		return run.report;
 	}
@@ -417,7 +445,8 @@ public final class Transfer {
 			super(path);
 			setName(path.getFileName() == null ? path.toString() : path.getFileName().toString());
 			setFullPath(path.toString());
-			setFolder(Files.isDirectory(path));
+			// A link to a folder is not walked: links can lead in circles.
+			setFolder(Files.isDirectory(path, java.nio.file.LinkOption.NOFOLLOW_LINKS));
 		}
 
 		@Override

@@ -9,14 +9,12 @@ import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 import javax.swing.SwingUtilities;
 
-import dev.nuclr.platform.events.NuclrEventListener;
-import dev.nuclr.platform.plugin.NuclrPluginCallback;
 import dev.nuclr.platform.plugin.NuclrPluginContext;
 import dev.nuclr.platform.plugin.NuclrResource;
 import dev.nuclr.plugin.core.panel.gdrive.Errors;
@@ -29,93 +27,120 @@ import lombok.extern.slf4j.Slf4j;
  * Editing a Drive file: the editor works on a copy on disk, and every save of that copy is sent
  * back to Drive as new content of the same file, so its ID and links stay.
  *
- * <p>A session belongs to the file being edited, not to the pane that opened it: closing the pane
- * does not lose a save. It ends shortly after the editor closes, and its copy is removed then. If
- * a save cannot be sent, the copy is kept and the user is told where it is.
+ * <p>A session belongs to the file being edited, not to the pane that opened it, and it does not
+ * guess when the editor closed: the copy is watched for as long as Commander runs, so a save is
+ * never missed, and it is removed when Commander exits. If a save cannot be sent, watching stops,
+ * the copy is kept and the user is told where it is.
  */
 @Slf4j
-public final class EditSessions implements NuclrEventListener {
+public final class EditSessions {
 
-	private static final String EDITOR_CLOSED = "plugin.fullscreen.close";
 	private static final long POLL_MILLIS = 750;
-	/** The editor may still be writing its save-on-close when it says it closed. */
-	private static final long CLOSE_GRACE_MILLIS = 1_500;
 
 	private static EditSessions instance;
 
-	private final Set<Session> sessions = ConcurrentHashMap.newKeySet();
+	/** Asks whether to overwrite what somebody else changed in Drive meanwhile. */
+	private final Predicate<String> overwrite;
+	/** Tells the user about a save that did not reach Drive. */
+	private final Consumer<String> tell;
 
-	private EditSessions() {
+	EditSessions(Predicate<String> overwrite, Consumer<String> tell) {
+		this.overwrite = overwrite;
+		this.tell = tell;
 	}
 
-	/** The one set of sessions; it listens for the editor closing from its first use on. */
-	public static synchronized EditSessions instance(NuclrPluginContext context) {
+	public static synchronized EditSessions instance() {
 		if (instance == null) {
-			instance = new EditSessions();
-			if (context != null && context.getEventBus() != null) {
-				context.getEventBus().subscribe(instance);
-			}
+			instance = new EditSessions(message -> confirm(tr("edit.title"), message),
+					message -> SwingUtilities.invokeLater(() -> Dialogs.error(Dialogs.active(), tr("edit.title"), message)));
 		}
 		return instance;
 	}
 
-	private static final class Session {
-		DriveApi api;
-		DriveFile file;
-		Path copy;
+	/** One file open for editing. */
+	public static final class Session {
+		final DriveApi api;
+		/** The file whose bytes are edited: what a shortcut points at, not the shortcut. */
+		final String fileId;
+		final String name;
+		final Path copy;
+		/** The copy as it was when it last matched Drive. */
 		long size;
 		long modified;
+		/** A change seen once; it is sent when the next look finds it unchanged, so never mid-write. */
+		long seenSize = -1;
+		long seenModified = -1;
 		/** Drive's own time of the last change we know of, to notice somebody else's edit. */
 		String remoteModified;
-		volatile boolean closing;
+
+		Session(DriveApi api, String fileId, String name, Path copy) {
+			this.api = api;
+			this.fileId = fileId;
+			this.name = name;
+			this.copy = copy;
+		}
 	}
 
 	/**
 	 * Open {@code copy}, the downloaded bytes of {@code file}, in the editor and keep Drive in step
 	 * with its saves.
 	 */
-	public void start(DriveApi api, DriveFile file, Path copy, NuclrPluginContext context) throws IOException {
-		var session = new Session();
-		session.api = api;
-		session.file = file;
-		session.copy = copy;
-		session.size = Files.size(copy);
-		session.modified = Files.getLastModifiedTime(copy).toMillis();
-		session.remoteModified = file.modifiedTime();
-		sessions.add(session);
+	public void start(Session session, DriveFile file, NuclrPluginContext context) throws IOException {
+		Path copy = session.copy;
+		removeAtExit(copy);
 		context.getEventBus().emit("mainpanel.edit", Map.of("resource", new LocalCopy(copy, file)), null);
-		Thread.ofVirtual().name("nuclr-gdrive-edit").start(() -> watch(session));
+		Thread.ofVirtual().name("nuclr-gdrive-edit").start(() -> {
+			try {
+				do {
+					Thread.sleep(POLL_MILLIS);
+				} while (sync(session));
+				// It stopped because a save did not reach Drive: that copy is the user's and stays.
+				AT_EXIT.remove(copy);
+			} catch (InterruptedException e) {
+				Thread.currentThread().interrupt();
+			}
+		});
 	}
 
-	private void watch(Session session) {
-		long closingSince = 0;
-		try {
-			while (true) {
-				try {
-					Thread.sleep(POLL_MILLIS);
-				} catch (InterruptedException e) {
-					Thread.currentThread().interrupt();
-					return;
+	/** Copies in step with Drive, removed when Commander exits. One that holds unsent edits is taken off. */
+	private static final java.util.Set<Path> AT_EXIT = java.util.concurrent.ConcurrentHashMap.newKeySet();
+	private static boolean hooked;
+
+	private static synchronized void removeAtExit(Path copy) {
+		AT_EXIT.add(copy);
+		if (!hooked) {
+			hooked = true;
+			Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+				for (Path path : AT_EXIT) {
+					try {
+						Files.deleteIfExists(path);
+						if (path.getParent() != null) {
+							Files.deleteIfExists(path.getParent());
+						}
+					} catch (IOException e) {
+						// Left in the temp folder.
+					}
 				}
-				if (session.closing && closingSince == 0) {
-					closingSince = System.currentTimeMillis();
-				}
-				if (!sync(session)) {
-					return; // the copy is kept: it holds edits that did not reach Drive
-				}
-				if (closingSince > 0 && System.currentTimeMillis() - closingSince >= CLOSE_GRACE_MILLIS) {
-					remove(session.copy);
-					return;
-				}
-			}
-		} finally {
-			sessions.remove(session);
+			}, "nuclr-gdrive-edit-cleanup"));
 		}
 	}
 
-	/** Send the copy to Drive if it changed. {@code false} ends the session and keeps the copy. */
-	private boolean sync(Session session) {
-		String name = session.file.name();
+	/** Note how the copy and the Drive file stand now, as what "unchanged" means from here on. */
+	public Session open(DriveApi api, DriveFile file, Path copy) throws IOException {
+		var session = new Session(api, file.targetId(), file.name(), copy);
+		session.size = Files.size(copy);
+		session.modified = Files.getLastModifiedTime(copy).toMillis();
+		// Asked now, not taken from the listing: the listing may be older than the bytes just fetched.
+		session.remoteModified = api.get(session.fileId).modifiedTime();
+		return session;
+	}
+
+	/**
+	 * Look at the copy once and send it to Drive if a save has settled.
+	 *
+	 * @return {@code false} when watching must stop: the copy holds edits that did not reach Drive
+	 */
+	boolean sync(Session session) {
 		try {
 			if (!Files.exists(session.copy)) {
 				return true; // mid-save: some editors replace the file
@@ -125,33 +150,27 @@ public final class EditSessions implements NuclrEventListener {
 			if (size == session.size && modified == session.modified) {
 				return true;
 			}
-			String remote = session.api.get(session.file.id()).modifiedTime();
-			if (!Objects.equals(remote, session.remoteModified) && !confirm(tr("edit.title"), tr("edit.conflict", name))) {
-				tell(tr("edit.kept", name, session.copy.toString()));
+			if (size != session.seenSize || modified != session.seenModified) {
+				session.seenSize = size;
+				session.seenModified = modified;
+				return true; // still being written, perhaps: look again
+			}
+			String remote = session.api.get(session.fileId).modifiedTime();
+			if (!Objects.equals(remote, session.remoteModified) && !overwrite.test(tr("edit.conflict", session.name))) {
+				tell.accept(tr("edit.kept", session.name, session.copy.toString()));
 				return false;
 			}
-			session.api.update(session.file.id(), () -> Files.newInputStream(session.copy), sent -> {
+			session.api.update(session.fileId, () -> Files.newInputStream(session.copy), sent -> {
 			}, () -> false);
 			session.size = size;
 			session.modified = modified;
-			session.remoteModified = session.api.get(session.file.id()).modifiedTime();
-			log.info("Saved {} back to Google Drive ({} bytes)", name, size);
+			session.remoteModified = session.api.get(session.fileId).modifiedTime();
+			log.info("Saved {} back to Google Drive ({} bytes)", session.name, size);
 			return true;
 		} catch (IOException e) {
-			log.warn("Could not save {} back to Google Drive: {}", name, e.toString());
-			tell(tr("edit.failed", name, Errors.message(e), session.copy.toString()));
+			log.warn("Could not save {} back to Google Drive: {}", session.name, e.toString());
+			tell.accept(tr("edit.failed", session.name, Errors.message(e), session.copy.toString()));
 			return false;
-		}
-	}
-
-	private static void remove(Path copy) {
-		try {
-			Files.deleteIfExists(copy);
-			if (copy.getParent() != null) {
-				Files.deleteIfExists(copy.getParent());
-			}
-		} catch (IOException e) {
-			log.debug("Could not remove the edited copy {}: {}", copy, e.getMessage());
 		}
 	}
 
@@ -165,24 +184,6 @@ public final class EditSessions implements NuclrEventListener {
 			log.warn("Could not ask about {}: {}", title, e.getMessage());
 		}
 		return answer.get();
-	}
-
-	private static void tell(String message) {
-		SwingUtilities.invokeLater(() -> Dialogs.error(Dialogs.active(), tr("edit.title"), message));
-	}
-
-	@Override
-	public void handleMessage(Object source, String type, Map<String, Object> eventData, NuclrPluginCallback callback) {
-		if (EDITOR_CLOSED.equals(type)) {
-			for (Session session : sessions) {
-				session.closing = true;
-			}
-		}
-	}
-
-	@Override
-	public boolean isMessageSupported(String type) {
-		return EDITOR_CLOSED.equals(type);
 	}
 
 	/** The copy on disk, under the Drive file's own name. */

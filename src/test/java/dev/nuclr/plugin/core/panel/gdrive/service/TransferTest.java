@@ -325,6 +325,54 @@ class TransferTest {
 	}
 
 	@Test
+	void aFolderMetAgainThroughAShortcutElsewhereIsStillCopiedInItsOwnRight() throws Exception {
+		google.add("root", "a", "A", FOLDER, null);
+		google.add("root", "b", "B", FOLDER, null);
+		google.add("b", "x", "inside.txt", "text/plain", 5L);
+		var link = google.add("a", "sc", "To B", SHORTCUT, null);
+		link.put("shortcutDetails", new HashMap<>(Map.of("targetId", "b", "targetMimeType", FOLDER)));
+		link.put("driveId", "sd-1");
+
+		var report = Transfer.out(api, in("root"), disk, Transfer.Existing.SKIP, false, watch);
+
+		assertEquals("bytes of x", text(disk.resolve("A/To B/inside.txt")));
+		assertEquals("bytes of x", text(disk.resolve("B/inside.txt")), "B is not dropped because A led to it first");
+		assertTrue(report.whole.containsAll(List.of("a", "b")));
+		// What the shortcut points at is listed without narrowing to the shortcut's own drive.
+		assertTrue(google.requests.stream().filter(r -> r.contains("%27b%27+in+parents") || r.contains("'b'"))
+				.noneMatch(r -> r.contains("driveId=sd-1")));
+	}
+
+	@Test
+	void movingToMyDriveUsesItsRealIdAndLeavesAloneWhatIsAlreadyThere() throws Exception {
+		var file = google.add("elsewhere", "y", "loose.txt", "text/plain", 5L);
+		file.put("parents", new ArrayList<>(List.of("elsewhere")));
+		var home = google.add("root", "z", "home.txt", "text/plain", 5L);
+		home.put("parents", new ArrayList<>(List.of("my-drive-id")));
+
+		var sources = new ArrayList<>(in("elsewhere"));
+		sources.addAll(in("root"));
+		var report = Transfer.move(api, sources, "root", null, watch);
+
+		assertEquals(2, report.done);
+		assertEquals(List.of("y: elsewhere -> my-drive-id"), google.moves);
+	}
+
+	@Test
+	void overwritingNeverWritesIntoAShortcut() throws Exception {
+		Files.writeString(disk.resolve("notes.txt"), "new");
+		var link = google.add("dest", "sc", "notes.txt", SHORTCUT, null);
+		link.put("shortcutDetails", new HashMap<>(Map.of("targetId", "real", "targetMimeType", "text/plain")));
+
+		var report = Transfer.in(api, "dest", null, List.of(local(disk.resolve("notes.txt"))), Transfer.Existing.OVERWRITE,
+				Transfer.children(null, cancel), watch);
+
+		assertEquals(0, report.done);
+		assertEquals(1, report.problems.size());
+		assertEquals(0, google.count("PATCH /upload"));
+	}
+
+	@Test
 	void driveNamesBecomeNamesEverySystemAccepts() {
 		assertEquals("a_b_c", Transfer.safeName("a/b\\c"));
 		assertEquals("report", Transfer.safeName("report. ."));

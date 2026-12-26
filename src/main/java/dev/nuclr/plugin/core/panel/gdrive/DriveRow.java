@@ -126,7 +126,9 @@ public final class DriveRow extends NuclrResource {
 	/** A file or folder listed under this row. */
 	DriveRow child(DriveFile child) {
 		boolean folder = child.folder();
-		String drive = child.driveId() != null ? child.driveId() : driveId;
+		// What a shortcut points at may be in another drive than the shortcut; listing it must not
+		// be narrowed to the shortcut's drive.
+		String drive = child.shortcut() ? null : child.driveId() != null ? child.driveId() : driveId;
 		var row = new DriveRow(folder ? Kind.FOLDER : Kind.FILE, accountId, child.targetId(), drive, null, child, this,
 				null);
 		row.label(ROOT_UUID + accountId + "/file/" + child.id(), child.name() == null ? "" : child.name(), folder);

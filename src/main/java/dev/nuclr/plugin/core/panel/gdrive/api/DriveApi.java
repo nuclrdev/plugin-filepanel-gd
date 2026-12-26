@@ -272,23 +272,36 @@ public final class DriveApi {
 	 * @return how many permissions were removed
 	 */
 	public int unshare(String fileId) throws IOException {
-		var response = send(token -> get(uri(endpoints.api() + "/files/" + segment(fileId) + "/permissions",
-				"supportsAllDrives", "true", "pageSize", "100", "fields",
-				"permissions(id,role,permissionDetails(inherited))"), token));
-		int removed = 0;
-		if (Json.map(response.body()).get("permissions") instanceof List<?> list) {
-			for (Object entry : list) {
-				if (!(entry instanceof Map<?, ?> permission) || "owner".equals(permission.get("role"))
-						|| !(permission.get("id") instanceof String id) || inherited(permission)) {
-					continue;
-				}
-				send(token -> HttpRequest.newBuilder(uri(endpoints.api() + "/files/" + segment(fileId) + "/permissions/"
-						+ segment(id), "supportsAllDrives", "true")).header("Authorization", "Bearer " + token).DELETE()
-						.build());
-				removed++;
+		// Read the whole list first: deleting while paging would shift the pages.
+		var ids = new java.util.ArrayList<String>();
+		String page = null;
+		do {
+			var params = new LinkedHashMap<String, String>();
+			params.put("supportsAllDrives", "true");
+			params.put("pageSize", "100");
+			params.put("fields", "nextPageToken,permissions(id,role,permissionDetails(inherited))");
+			if (page != null) {
+				params.put("pageToken", page);
 			}
+			var response = send(token -> get(uri(endpoints.api() + "/files/" + segment(fileId) + "/permissions", params),
+					token));
+			var answer = Json.map(response.body());
+			if (answer.get("permissions") instanceof List<?> list) {
+				for (Object entry : list) {
+					if (entry instanceof Map<?, ?> permission && !"owner".equals(permission.get("role"))
+							&& permission.get("id") instanceof String id && !inherited(permission)) {
+						ids.add(id);
+					}
+				}
+			}
+			page = answer.get("nextPageToken") instanceof String next ? next : null;
+		} while (page != null);
+		for (String id : ids) {
+			send(token -> HttpRequest.newBuilder(uri(endpoints.api() + "/files/" + segment(fileId) + "/permissions/"
+					+ segment(id), "supportsAllDrives", "true")).header("Authorization", "Bearer " + token).DELETE()
+					.build());
 		}
-		return removed;
+		return ids.size();
 	}
 
 	private static boolean inherited(Map<?, ?> permission) {

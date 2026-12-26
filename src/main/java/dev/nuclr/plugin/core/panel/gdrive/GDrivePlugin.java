@@ -417,7 +417,7 @@ public final class GDrivePlugin implements FilePanelNuclrPlugin {
 			case ADD_ACCOUNT -> connect(data, false);
 			case REMOVE_ACCOUNT -> removeAccount(focusedResource, data);
 			case DELETE, DELETE_PERMANENT -> {
-				if (focusedResource instanceof DriveRow row && row.kind() == DriveRow.Kind.ACCOUNT) {
+				if (focusedResource instanceof DriveRow row && row.kind() == DriveRow.Kind.ACCOUNT && !row.isUp()) {
 					removeAccount(focusedResource, data);
 				} else {
 					actions.delete(selectedResources, focusedResource, DELETE_PERMANENT.equals(actionType));

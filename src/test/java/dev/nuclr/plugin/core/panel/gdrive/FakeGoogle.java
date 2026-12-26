@@ -240,7 +240,8 @@ public final class FakeGoogle implements AutoCloseable {
 				exchange.sendResponseHeaders(200, bytes.length);
 				exchange.getResponseBody().write(bytes);
 			} else if (path.startsWith("/drive/v3/files/") && method.equals("GET")) {
-				var file = find(path.substring("/drive/v3/files/".length()));
+				String asked = path.substring("/drive/v3/files/".length());
+				var file = asked.equals("root") ? Map.<String, Object>of("id", "my-drive-id") : find(asked);
 				if (file == null) {
 					error(exchange, 404, "notFound", "File not found");
 				} else {
@@ -386,6 +387,10 @@ public final class FakeGoogle implements AutoCloseable {
 		if (!total.equals("*") && Long.parseLong(total) == session.data.size()) {
 			if (session.updates != null) {
 				updated.put(session.updates, session.data.toByteArray());
+				var changed = find(session.updates);
+				if (changed != null) {
+					changed.put("modifiedTime", "2026-12-26T00:00:" + String.format("%02d", next() % 60) + ".000Z");
+				}
 				sessions.remove(id);
 				json(exchange, 200, Map.of("id", session.updates));
 				return;
