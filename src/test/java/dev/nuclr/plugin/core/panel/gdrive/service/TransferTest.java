@@ -373,6 +373,28 @@ class TransferTest {
 	}
 
 	@Test
+	void aFolderAlreadyOnDiskIsFilledAndItsFilesFollowTheChoice() throws Exception {
+		google.add("root", "f1", "Reports", FOLDER, null);
+		google.add("f1", "a", "q4.pdf", "application/pdf", 5L);
+		google.add("f1", "b", "new.pdf", "application/pdf", 5L);
+		Files.createDirectories(disk.resolve("Reports"));
+		Files.writeString(disk.resolve("Reports/q4.pdf"), "mine");
+		Files.writeString(disk.resolve("Reports/other.txt"), "untouched");
+
+		var skip = Transfer.out(api, in("root"), disk, Transfer.Existing.SKIP, false, watch);
+		assertEquals("mine", text(disk.resolve("Reports/q4.pdf")), "Skip never changes a file that is there");
+		assertEquals("bytes of b", text(disk.resolve("Reports/new.pdf")));
+		assertEquals(1, skip.skipped);
+		assertFalse(skip.whole.contains("f1"), "a folder with a skipped file is not trashed by a move");
+
+		Transfer.out(api, in("root"), disk, Transfer.Existing.KEEP_BOTH, false, watch);
+		assertEquals("mine", text(disk.resolve("Reports/q4.pdf")), "Keep both never changes it either");
+		assertEquals("bytes of a", text(disk.resolve("Reports/q4 (2).pdf")));
+		assertEquals("untouched", text(disk.resolve("Reports/other.txt")));
+		assertFalse(Files.exists(disk.resolve("Reports (2)")));
+	}
+
+	@Test
 	void driveNamesBecomeNamesEverySystemAccepts() {
 		assertEquals("a_b_c", Transfer.safeName("a/b\\c"));
 		assertEquals("report", Transfer.safeName("report. ."));

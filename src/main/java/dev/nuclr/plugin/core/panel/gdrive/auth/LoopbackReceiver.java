@@ -39,7 +39,10 @@ public final class LoopbackReceiver implements AutoCloseable {
 	}
 
 	public static LoopbackReceiver open(String state) throws IOException {
-		var server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+		// The address is spelled out, the same one redirectUri() gives Google: "the loopback address"
+		// is ::1 on a system that prefers IPv6, and the browser would then come back to nobody.
+		var server = HttpServer.create(
+				new InetSocketAddress(InetAddress.getByAddress(new byte[] { 127, 0, 0, 1 }), 0), 0);
 		var receiver = new LoopbackReceiver(server, state);
 		server.createContext("/", receiver::handle);
 		server.start();

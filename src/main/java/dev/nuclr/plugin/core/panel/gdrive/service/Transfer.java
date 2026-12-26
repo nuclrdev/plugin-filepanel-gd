@@ -132,6 +132,8 @@ public final class Transfer {
 			if (!entered.add(file.targetId())) {
 				return; // a shortcut back into a folder we are inside: a loop, not a failure
 			}
+			// A folder of that name already on disk is filled, as in any file manager; what happens to
+			// a file in it that is already there is the user's choice, applied file by file below.
 			Path sub = directory.resolve(fresh(safeName(label), directory, written));
 			try {
 				Files.createDirectories(sub);
